@@ -11,9 +11,16 @@ on:
       - main
 
 jobs:
+  dependabot-build:
+    name: Build when dependabot pull request is created
+    if: ${{ github.actor == 'dependabot[bot]' && github.event.pull_request.draft == false }}
+    uses: Informasjonsforvaltning/workflows/.github/workflows/build.yaml@main
+    with:
+      java_version: '21'
+
   build-fdk-resource-service:
     name: Build when pull request is created
-    if: github.event.pull_request.draft == false
+    if: ${{ github.actor != 'dependabot[bot]' && github.event.pull_request.draft == false }}
     uses: Informasjonsforvaltning/workflows/.github/workflows/build-push.yaml@main
     with:
       app_name: fdk-resource-service
@@ -27,7 +34,7 @@ jobs:
 
   deploy:
     name: Deploy to staging environment with reusable workflow
-    if: github.event.pull_request.draft == false
+    if: ${{ github.actor != 'dependabot[bot]' && github.event.pull_request.draft == false }}
     needs: build-fdk-resource-service
     permissions:
       contents: read
