@@ -14,7 +14,7 @@ These instructions will give you a copy of the project up and running on your lo
 
 Ensure you have the following installed:
 
-- Java 21
+- Java 25
 - Maven
 - Docker
 
@@ -58,7 +58,7 @@ mvn verify
 ## Technology Stack
 
 - **Language**: Kotlin
-- **Framework**: Spring Boot 3.5.6
+- **Framework**: Spring Boot 4.2
 - **Database**: PostgreSQL with JSONB
 - **Message Queue**: Apache Kafka with Avro serialization
 - **Schema Registry**: Confluent Schema Registry

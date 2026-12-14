@@ -6,7 +6,7 @@ import org.springframework.context.annotation.Configuration
 /**
  * Configuration properties for union graph feature flags.
  */
-@Configuration
+@Configuration(proxyBeanMethods = false)
 @ConfigurationProperties(prefix = "app.union-graphs")
 data class UnionGraphFeatureConfig(
     /**
