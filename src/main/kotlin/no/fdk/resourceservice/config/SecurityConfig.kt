@@ -50,6 +50,13 @@ class SecurityConfig(
                     .permitAll() // Graph endpoint is public
                     .requestMatchers(HttpMethod.GET, "/v1/union-graphs/{id}/oai-pmh")
                     .permitAll() // OAI-PMH endpoint is public
+                    .requestMatchers(
+                        HttpMethod.HEAD,
+                        "/v1/union-graphs/available",
+                        "/v1/union-graphs/{id}/info",
+                        "/v1/union-graphs/{id}/graph",
+                        "/v1/union-graphs/{id}/oai-pmh",
+                    ).permitAll()
                     .requestMatchers("/v1/union-graphs", "/v1/union-graphs/**")
                     .hasRole("API_USER")
                     .anyRequest()
