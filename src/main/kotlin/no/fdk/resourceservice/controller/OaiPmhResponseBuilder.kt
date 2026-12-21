@@ -13,6 +13,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
+import java.util.Base64
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.transform.OutputKeys
 import javax.xml.transform.TransformerFactory
@@ -262,21 +263,32 @@ class OaiPmhResponseBuilder {
     }
 
     /**
-     * Creates a resumption token for pagination.
-     * Format without filters: {id}:{metadataPrefix}:{startIndex}
-     * Format with filters: {id}:{metadataPrefix}:{startIndex}|{from}|{until}|{publisherOrgnr} (empty segment for absent)
+     * Creates an opaque, URL-safe resumption token for pagination: the base64url encoding (without padding) of
+     * {id}:{metadataPrefix}:{startIndex}, followed by |{from}|{until}|{publisherOrgnr} when any filter is present.
      */
     fun createResumptionToken(id: String, metadataPrefix: String, startIndex: Int, filterParams: OaiPmhFilterParams? = null): String {
         val base = "$id:$metadataPrefix:$startIndex"
-        if (filterParams == null ||
-            (filterParams.fromTs == null && filterParams.untilTs == null && filterParams.publisherOrgnr.isNullOrBlank())
-        ) {
-            return base
+        val plain =
+            if (filterParams == null ||
+                (filterParams.fromTs == null && filterParams.untilTs == null && filterParams.publisherOrgnr.isNullOrBlank())
+            ) {
+                base
+            } else {
+                val fromStr = filterParams.fromTs?.toInstant()?.toString() ?: ""
+                val untilStr = filterParams.untilTs?.toInstant()?.toString() ?: ""
+                val setStr = filterParams.publisherOrgnr ?: ""
+                "$base|$fromStr|$untilStr|$setStr"
+            }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(plain.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun decodeResumptionToken(token: String): String? {
+        if (token.contains(':')) return token
+        return try {
+            String(Base64.getUrlDecoder().decode(token), Charsets.UTF_8)
+        } catch (e: IllegalArgumentException) {
+            null
         }
-        val fromStr = filterParams.fromTs?.toInstant()?.toString() ?: ""
-        val untilStr = filterParams.untilTs?.toInstant()?.toString() ?: ""
-        val setStr = filterParams.publisherOrgnr ?: ""
-        return "$base|$fromStr|$untilStr|$setStr"
     }
 
     /**
@@ -289,7 +301,8 @@ class OaiPmhResponseBuilder {
     /**
      * Parses a resumption token including optional from/until/set. Returns (offset, metadataPrefix, filterParams) or null.
      */
-    fun parseResumptionTokenWithFilters(token: String, expectedId: String): Triple<Int, String, OaiPmhFilterParams?>? {
+    fun parseResumptionTokenWithFilters(encodedToken: String, expectedId: String): Triple<Int, String, OaiPmhFilterParams?>? {
+        val token = decodeResumptionToken(encodedToken) ?: return null
         val pipe = token.indexOf('|')
         val base = if (pipe >= 0) token.substring(0, pipe) else token
         val parts = base.split(":")

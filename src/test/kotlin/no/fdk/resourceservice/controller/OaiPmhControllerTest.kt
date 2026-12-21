@@ -2,10 +2,13 @@ package no.fdk.resourceservice.controller
 
 import com.ninjasquad.springmockk.MockkBean
 import io.mockk.every
+import io.mockk.verify
 import no.fdk.resourceservice.model.UnionGraphOrder
 import no.fdk.resourceservice.model.UnionGraphResourceSnapshot
 import no.fdk.resourceservice.repository.UnionGraphResourceSnapshotRepository
 import no.fdk.resourceservice.service.UnionGraphService
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest
 import org.springframework.context.annotation.Import
@@ -1243,5 +1246,185 @@ class OaiPmhControllerTest : BaseControllerTest() {
             ).andExpect(status().isOk)
             .andExpect(xpath("/OAI-PMH/GetRecord/record/header/datestamp").string("2024-06-10T14:30:00Z"))
             .andExpect(xpath("/OAI-PMH/GetRecord/record/header/setSpec").string("org:974760673"))
+    }
+
+    private fun pagedSnapshots(unionGraphId: String, range: IntRange, publisherOrgnr: String? = null) = range.map {
+        UnionGraphResourceSnapshot(
+            unionGraphId = unionGraphId,
+            resourceId = "resource-$it",
+            resourceType = "DATASET",
+            resourceGraphData = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"></rdf:RDF>",
+            resourceGraphFormat = "RDF_XML",
+            resourceModifiedAt = Instant.parse("2024-06-15T10:00:00Z"),
+            publisherOrgnr = publisherOrgnr,
+        )
+    }
+
+    private fun resumptionTokenFrom(response: String): String {
+        val token =
+            Regex("""<resumptionToken[^>]*>([^<]+)</resumptionToken>""")
+                .find(response)
+                ?.groupValues
+                ?.get(1)
+        assertNotNull(token)
+        assertTrue(token!!.matches(Regex("^[A-Za-z0-9_-]+$")), token)
+        return token
+    }
+
+    @Test
+    fun `ListRecords with set should keep the set filter when following the resumption token`() {
+        val id = "test-order-set-paging"
+        val orgnr = "971040238"
+        val sentinel = java.sql.Timestamp.valueOf("2099-12-31 23:59:59")
+        every { unionGraphService.getOrder(id) } returns
+            UnionGraphOrder(
+                id = id,
+                name = "Test Order",
+                status = UnionGraphOrder.GraphStatus.COMPLETED,
+                resourceTypes = listOf("DATASET"),
+            )
+        every {
+            unionGraphResourceSnapshotRepository.findByUnionGraphIdAndResourceTypePaginated(
+                id,
+                "DATASET",
+                0,
+                50,
+                sentinel,
+                null,
+                null,
+                orgnr,
+            )
+        } returns pagedSnapshots(id, 1..50, orgnr)
+        every {
+            unionGraphResourceSnapshotRepository.findByUnionGraphIdAndResourceTypePaginated(
+                id,
+                "DATASET",
+                50,
+                50,
+                sentinel,
+                null,
+                null,
+                orgnr,
+            )
+        } returns pagedSnapshots(id, 51..51, orgnr)
+        every {
+            unionGraphResourceSnapshotRepository.countByUnionGraphIdAndResourceType(id, "DATASET", sentinel, null, null, orgnr)
+        } returns 51L
+
+        val firstPage =
+            mockMvc
+                .perform(
+                    get("/v1/union-graphs/$id/oai-pmh")
+                        .param("verb", "ListRecords")
+                        .param("metadataPrefix", "rdfxml")
+                        .param("set", "org:$orgnr"),
+                ).andExpect(status().isOk)
+                .andExpect(xpath("count(/OAI-PMH/ListRecords/record)").number(50.0))
+                .andReturn()
+                .response.contentAsString
+
+        mockMvc
+            .perform(
+                get("/v1/union-graphs/$id/oai-pmh")
+                    .param("verb", "ListRecords")
+                    .param("resumptionToken", resumptionTokenFrom(firstPage)),
+            ).andExpect(status().isOk)
+            .andExpect(xpath("/OAI-PMH/error").doesNotExist())
+            .andExpect(xpath("count(/OAI-PMH/ListRecords/record)").number(1.0))
+            .andExpect(xpath("/OAI-PMH/ListRecords/record/header/identifier[contains(., '/records/resource-51')]").exists())
+            .andExpect(xpath("/OAI-PMH/ListRecords/record/header/setSpec").string("org:$orgnr"))
+            .andExpect(xpath("/OAI-PMH/ListRecords/resumptionToken/@cursor").string("50"))
+
+        verify(exactly = 1) {
+            unionGraphResourceSnapshotRepository.findByUnionGraphIdAndResourceTypePaginated(
+                id,
+                "DATASET",
+                50,
+                50,
+                sentinel,
+                null,
+                null,
+                orgnr,
+            )
+        }
+    }
+
+    @Test
+    fun `ListIdentifiers with from and until should keep the date filters when following the resumption token`() {
+        val id = "test-order-dates-paging"
+        val sentinel = java.sql.Timestamp.valueOf("2099-12-31 23:59:59")
+        val fromTs = java.sql.Timestamp.from(Instant.parse("2024-01-01T00:00:00Z"))
+        val untilTs = java.sql.Timestamp.from(Instant.parse("2024-12-31T23:59:59Z"))
+        every { unionGraphService.getOrder(id) } returns
+            UnionGraphOrder(
+                id = id,
+                name = "Test Order",
+                status = UnionGraphOrder.GraphStatus.COMPLETED,
+                resourceTypes = listOf("DATASET"),
+            )
+        every {
+            unionGraphResourceSnapshotRepository.findByUnionGraphIdAndResourceTypePaginated(
+                id,
+                "DATASET",
+                0,
+                50,
+                sentinel,
+                fromTs,
+                untilTs,
+                null,
+            )
+        } returns pagedSnapshots(id, 1..50)
+        every {
+            unionGraphResourceSnapshotRepository.findByUnionGraphIdAndResourceTypePaginated(
+                id,
+                "DATASET",
+                50,
+                50,
+                sentinel,
+                fromTs,
+                untilTs,
+                null,
+            )
+        } returns pagedSnapshots(id, 51..51)
+        every {
+            unionGraphResourceSnapshotRepository.countByUnionGraphIdAndResourceType(id, "DATASET", sentinel, fromTs, untilTs, null)
+        } returns 51L
+
+        val firstPage =
+            mockMvc
+                .perform(
+                    get("/v1/union-graphs/$id/oai-pmh")
+                        .param("verb", "ListIdentifiers")
+                        .param("metadataPrefix", "rdfxml")
+                        .param("from", "2024-01-01T00:00:00Z")
+                        .param("until", "2024-12-31T23:59:59Z"),
+                ).andExpect(status().isOk)
+                .andExpect(xpath("count(/OAI-PMH/ListIdentifiers/header)").number(50.0))
+                .andReturn()
+                .response.contentAsString
+
+        mockMvc
+            .perform(
+                get("/v1/union-graphs/$id/oai-pmh")
+                    .param("verb", "ListIdentifiers")
+                    .param("resumptionToken", resumptionTokenFrom(firstPage)),
+            ).andExpect(status().isOk)
+            .andExpect(xpath("/OAI-PMH/error").doesNotExist())
+            .andExpect(xpath("count(/OAI-PMH/ListIdentifiers/header)").number(1.0))
+            .andExpect(xpath("/OAI-PMH/ListIdentifiers/header/identifier[contains(., '/records/resource-51')]").exists())
+            .andExpect(xpath("/OAI-PMH/ListIdentifiers/resumptionToken/@cursor").string("50"))
+
+        verify(exactly = 1) {
+            unionGraphResourceSnapshotRepository.findByUnionGraphIdAndResourceTypePaginated(
+                id,
+                "DATASET",
+                50,
+                50,
+                sentinel,
+                fromTs,
+                untilTs,
+                null,
+            )
+        }
     }
 }

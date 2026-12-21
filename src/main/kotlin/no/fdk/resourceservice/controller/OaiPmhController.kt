@@ -59,7 +59,7 @@ class OaiPmhController(
             "Pagination is supported via resumption tokens for ListIdentifiers and ListRecords. " +
             "When a resumption token is provided, the metadataPrefix " +
             "is extracted from the token and does not need to be specified again. " +
-            "The resumption token format is: `{unionGraphId}:rdfxml:{resourceOffset}`",
+            "Resumption tokens are opaque and must be passed back unchanged.",
     )
     @ApiResponses(
         value = [
