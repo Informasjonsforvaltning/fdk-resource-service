@@ -1427,4 +1427,86 @@ class OaiPmhControllerTest : BaseControllerTest() {
             )
         }
     }
+
+    @Test
+    fun `ListIdentifiers should return badArgument when from is not a valid date`() {
+        every { unionGraphService.getOrder("test-order-invalid-from") } returns
+            UnionGraphOrder(id = "test-order-invalid-from", name = "Test Order", status = UnionGraphOrder.GraphStatus.COMPLETED)
+
+        mockMvc
+            .perform(
+                get("/v1/union-graphs/test-order-invalid-from/oai-pmh")
+                    .param("verb", "ListIdentifiers")
+                    .param("metadataPrefix", "rdfxml")
+                    .param("from", "2026-13-45"),
+            ).andExpect(status().isBadRequest)
+            .andExpect(xpath("/OAI-PMH/error/@code").string("badArgument"))
+    }
+
+    @Test
+    fun `ListRecords should return badArgument when until is not a valid date`() {
+        every { unionGraphService.getOrder("test-order-invalid-until") } returns
+            UnionGraphOrder(id = "test-order-invalid-until", name = "Test Order", status = UnionGraphOrder.GraphStatus.COMPLETED)
+
+        mockMvc
+            .perform(
+                get("/v1/union-graphs/test-order-invalid-until/oai-pmh")
+                    .param("verb", "ListRecords")
+                    .param("metadataPrefix", "rdfxml")
+                    .param("until", "not-a-date"),
+            ).andExpect(status().isBadRequest)
+            .andExpect(xpath("/OAI-PMH/error/@code").string("badArgument"))
+    }
+
+    @Test
+    fun `ListIdentifiers with date-only until should include the whole day`() {
+        val id = "test-order-until-day"
+        val sentinel = java.sql.Timestamp.valueOf("2099-12-31 23:59:59")
+        val endOfDay = java.sql.Timestamp.from(Instant.parse("2024-06-15T23:59:59.999999Z"))
+        every { unionGraphService.getOrder(id) } returns
+            UnionGraphOrder(
+                id = id,
+                name = "Test Order",
+                status = UnionGraphOrder.GraphStatus.COMPLETED,
+                resourceTypes = listOf("DATASET"),
+            )
+        every {
+            unionGraphResourceSnapshotRepository.findByUnionGraphIdAndResourceTypePaginated(
+                id,
+                "DATASET",
+                0,
+                50,
+                sentinel,
+                null,
+                endOfDay,
+                null,
+            )
+        } returns pagedSnapshots(id, 1..1)
+        every {
+            unionGraphResourceSnapshotRepository.countByUnionGraphIdAndResourceType(id, "DATASET", sentinel, null, endOfDay, null)
+        } returns 1L
+
+        mockMvc
+            .perform(
+                get("/v1/union-graphs/$id/oai-pmh")
+                    .param("verb", "ListIdentifiers")
+                    .param("metadataPrefix", "rdfxml")
+                    .param("until", "2024-06-15"),
+            ).andExpect(status().isOk)
+            .andExpect(xpath("/OAI-PMH/error").doesNotExist())
+            .andExpect(xpath("count(/OAI-PMH/ListIdentifiers/header)").number(1.0))
+
+        verify(exactly = 1) {
+            unionGraphResourceSnapshotRepository.findByUnionGraphIdAndResourceTypePaginated(
+                id,
+                "DATASET",
+                0,
+                50,
+                sentinel,
+                null,
+                endOfDay,
+                null,
+            )
+        }
+    }
 }
