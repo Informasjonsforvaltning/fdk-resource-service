@@ -13,6 +13,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
+import java.time.temporal.ChronoUnit
 import java.util.Base64
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.transform.OutputKeys
@@ -233,17 +234,26 @@ class OaiPmhResponseBuilder {
     /** OAI-PMH optional filter params (from/until dates and set orgnr). */
     data class OaiPmhFilterParams(val fromTs: java.sql.Timestamp?, val untilTs: java.sql.Timestamp?, val publisherOrgnr: String?)
 
+    sealed interface FilterParseResult {
+        data class Valid(val params: OaiPmhFilterParams?) : FilterParseResult
+
+        data class Invalid(val message: String) : FilterParseResult
+    }
+
     /**
      * Parses OAI-PMH date (from/until). Supports yyyy-MM-dd and yyyy-MM-dd'T'HH:mm:ss'Z'.
+     * With endOfDay, a date without time is the last microsecond of that day, so until includes the whole day.
      */
-    fun parseOaiDate(s: String?): Instant? {
+    fun parseOaiDate(s: String?, endOfDay: Boolean = false): Instant? {
         if (s.isNullOrBlank()) return null
         return try {
             if (s.length == 10) {
-                java.time.LocalDate
-                    .parse(s)
-                    .atStartOfDay(java.time.ZoneOffset.UTC)
-                    .toInstant()
+                val startOfDay =
+                    java.time.LocalDate
+                        .parse(s)
+                        .atStartOfDay(java.time.ZoneOffset.UTC)
+                        .toInstant()
+                if (endOfDay) startOfDay.plus(1, ChronoUnit.DAYS).minus(1, ChronoUnit.MICROS) else startOfDay
             } else {
                 Instant.parse(s)
             }
@@ -335,22 +345,34 @@ class OaiPmhResponseBuilder {
     }
 
     /**
-     * Parses from/until/set request params and validates. Returns filter params or null if invalid or no filters.
+     * Parses and validates from/until/set request params. Valid(null) means no filters were given.
      */
-    fun parseAndValidateFilters(from: String?, until: String?, set: String?): OaiPmhFilterParams? {
-        val fromTs = parseOaiDate(from)?.let { java.sql.Timestamp.from(it) }
-        val untilTs = parseOaiDate(until)?.let { java.sql.Timestamp.from(it) }
+    fun parseAndValidateFilters(from: String?, until: String?, set: String?): FilterParseResult {
+        val fromInstant = parseOaiDate(from)
+        if (!from.isNullOrBlank() && fromInstant == null) {
+            return FilterParseResult.Invalid("Invalid from date. Expected YYYY-MM-DD or YYYY-MM-DDThh:mm:ssZ")
+        }
+        val untilInstant = parseOaiDate(until, endOfDay = true)
+        if (!until.isNullOrBlank() && untilInstant == null) {
+            return FilterParseResult.Invalid("Invalid until date. Expected YYYY-MM-DD or YYYY-MM-DDThh:mm:ssZ")
+        }
         val publisherOrgnr = parseSetOrgnr(set)
-        if (set != null && set.isNotBlank() && publisherOrgnr == null) {
-            return null // badArgument: invalid set format
+        if (!set.isNullOrBlank() && publisherOrgnr == null) {
+            return FilterParseResult.Invalid("Invalid set format. Expected org:{orgnr}")
         }
-        if (fromTs != null && untilTs != null && fromTs.after(untilTs)) {
-            return null // badArgument: from > until
+        if (fromInstant != null && untilInstant != null && fromInstant.isAfter(untilInstant)) {
+            return FilterParseResult.Invalid("from must be less than or equal to until")
         }
-        if (fromTs == null && untilTs == null && publisherOrgnr.isNullOrBlank()) {
-            return null // no filters
+        if (fromInstant == null && untilInstant == null && publisherOrgnr == null) {
+            return FilterParseResult.Valid(null)
         }
-        return OaiPmhFilterParams(fromTs, untilTs, publisherOrgnr)
+        return FilterParseResult.Valid(
+            OaiPmhFilterParams(
+                fromInstant?.let { java.sql.Timestamp.from(it) },
+                untilInstant?.let { java.sql.Timestamp.from(it) },
+                publisherOrgnr,
+            ),
+        )
     }
 
     /**
