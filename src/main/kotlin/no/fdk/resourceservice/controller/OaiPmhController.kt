@@ -483,35 +483,11 @@ class OaiPmhController(
                 Triple(parsed.first, parsed.second, parsed.third)
             } else {
                 val filters =
-                    if (from != null || until != null || set != null) {
-                        val f = responseBuilder.parseAndValidateFilters(from, until, set)
-                        if (f == null) {
-                            if (set != null && set.isNotBlank() && responseBuilder.parseSetOrgnr(set) == null) {
-                                return responseBuilder.errorResponse(
-                                    "badArgument",
-                                    "Invalid set format. Expected org:{orgnr}",
-                                    id,
-                                    httpRequest,
-                                )
-                            }
-                            if (from != null && until != null) {
-                                val fromTs = responseBuilder.parseOaiDate(from)
-                                val untilTs = responseBuilder.parseOaiDate(until)
-                                if (fromTs != null && untilTs != null && fromTs.isAfter(untilTs)) {
-                                    return responseBuilder.errorResponse(
-                                        "badArgument",
-                                        "from must be less than or equal to until",
-                                        id,
-                                        httpRequest,
-                                    )
-                                }
-                            }
-                            null
-                        } else {
-                            f
-                        }
-                    } else {
-                        null
+                    when (val result = responseBuilder.parseAndValidateFilters(from, until, set)) {
+                        is OaiPmhResponseBuilder.FilterParseResult.Invalid ->
+                            return responseBuilder.errorResponse("badArgument", result.message, id, httpRequest)
+
+                        is OaiPmhResponseBuilder.FilterParseResult.Valid -> result.params
                     }
                 Triple(0, metadataPrefix?.lowercase() ?: "rdfxml", filters)
             }
@@ -742,35 +718,11 @@ class OaiPmhController(
                 Triple(parsed.first, parsed.second, parsed.third)
             } else {
                 val filters =
-                    if (from != null || until != null || set != null) {
-                        val f = responseBuilder.parseAndValidateFilters(from, until, set)
-                        if (f == null) {
-                            if (set != null && set.isNotBlank() && responseBuilder.parseSetOrgnr(set) == null) {
-                                return responseBuilder.errorResponse(
-                                    "badArgument",
-                                    "Invalid set format. Expected org:{orgnr}",
-                                    id,
-                                    httpRequest,
-                                )
-                            }
-                            if (from != null && until != null) {
-                                val fromTs = responseBuilder.parseOaiDate(from)
-                                val untilTs = responseBuilder.parseOaiDate(until)
-                                if (fromTs != null && untilTs != null && fromTs.isAfter(untilTs)) {
-                                    return responseBuilder.errorResponse(
-                                        "badArgument",
-                                        "from must be less than or equal to until",
-                                        id,
-                                        httpRequest,
-                                    )
-                                }
-                            }
-                            null
-                        } else {
-                            f
-                        }
-                    } else {
-                        null
+                    when (val result = responseBuilder.parseAndValidateFilters(from, until, set)) {
+                        is OaiPmhResponseBuilder.FilterParseResult.Invalid ->
+                            return responseBuilder.errorResponse("badArgument", result.message, id, httpRequest)
+
+                        is OaiPmhResponseBuilder.FilterParseResult.Valid -> result.params
                     }
                 Triple(0, metadataPrefix?.lowercase() ?: "rdfxml", filters)
             }

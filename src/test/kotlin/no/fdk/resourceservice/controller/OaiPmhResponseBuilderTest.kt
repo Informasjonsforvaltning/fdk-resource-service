@@ -61,4 +61,37 @@ class OaiPmhResponseBuilderTest {
     fun `malformed resumption token is rejected`() {
         assertNull(builder.parseResumptionTokenWithFilters("not*base64", "order-1"))
     }
+
+    @Test
+    fun `invalid from or until is rejected instead of ignored`() {
+        assertTrue(builder.parseAndValidateFilters("2026-13-45", null, null) is OaiPmhResponseBuilder.FilterParseResult.Invalid)
+        assertTrue(builder.parseAndValidateFilters(null, "yesterday", null) is OaiPmhResponseBuilder.FilterParseResult.Invalid)
+    }
+
+    @Test
+    fun `no filters gives valid result without params`() {
+        assertEquals(OaiPmhResponseBuilder.FilterParseResult.Valid(null), builder.parseAndValidateFilters(null, null, null))
+    }
+
+    @Test
+    fun `date-only until covers the whole day while from starts at midnight`() {
+        assertEquals(
+            OaiPmhResponseBuilder.FilterParseResult.Valid(
+                OaiPmhFilterParams(
+                    Timestamp.from(Instant.parse("2024-06-15T00:00:00Z")),
+                    Timestamp.from(Instant.parse("2024-06-15T23:59:59.999999Z")),
+                    null,
+                ),
+            ),
+            builder.parseAndValidateFilters("2024-06-15", "2024-06-15", null),
+        )
+    }
+
+    @Test
+    fun `date-only until survives the resumption token`() {
+        val filters = (builder.parseAndValidateFilters(null, "2024-06-15", null) as OaiPmhResponseBuilder.FilterParseResult.Valid).params
+        val token = builder.createResumptionToken("order-1", "rdfxml", 50, filters)
+
+        assertEquals(Triple(50, "rdfxml", filters), builder.parseResumptionTokenWithFilters(token, "order-1"))
+    }
 }
