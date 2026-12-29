@@ -2,6 +2,7 @@ package no.fdk.resourceservice.integration
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import jakarta.persistence.EntityManager
+import no.fdk.resourceservice.model.ResourceEntity
 import no.fdk.resourceservice.model.ResourceType
 import no.fdk.resourceservice.model.UnionGraphOrder
 import no.fdk.resourceservice.model.UnionGraphProcessingState
@@ -11,6 +12,7 @@ import no.fdk.resourceservice.repository.ResourceRepository
 import no.fdk.resourceservice.repository.UnionGraphOrderRepository
 import no.fdk.resourceservice.repository.UnionGraphResourceSnapshotRepository
 import no.fdk.resourceservice.service.ResourceService
+import no.fdk.resourceservice.service.UnionGraphOrderLock
 import no.fdk.resourceservice.service.UnionGraphProcessor
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -19,6 +21,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.test.context.TestPropertySource
@@ -28,6 +31,7 @@ import java.sql.Timestamp
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 
 /**
@@ -66,6 +70,9 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
 
     @Autowired
     private lateinit var entityManager: EntityManager
+
+    @Autowired
+    private lateinit var unionGraphOrderLock: UnionGraphOrderLock
 
     private val logger = LoggerFactory.getLogger(UnionGraphIntegrationTest::class.java)
 
@@ -809,8 +816,113 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
         assertEquals("other-instance", order.lockedBy)
     }
 
+    @Test
+    fun `tryRun should skip the action only while the same order is locked`() {
+        // Given a locked order
+        var sameOrder = true
+        var otherOrder = false
+        val locked =
+            unionGraphOrderLock.tryRun("order-1") {
+                // When others try to lock the same order and another order
+                sameOrder = unionGraphOrderLock.tryRun("order-1") {}
+                otherOrder = unionGraphOrderLock.tryRun("order-2") {}
+            }
+
+        // Then only the same order is blocked, and it is available again afterwards
+        assertTrue(locked)
+        assertFalse(sameOrder)
+        assertTrue(otherOrder)
+        assertTrue(unionGraphOrderLock.tryRun("order-1") {})
+    }
+
+    @Test
+    fun `tryRun should release the lock when the action fails`() {
+        // Given an action that fails while holding the lock
+        assertThrows<IllegalStateException> {
+            unionGraphOrderLock.tryRun("order-1") { throw IllegalStateException("Failed") }
+        }
+
+        // Then the order can be locked again
+        assertTrue(unionGraphOrderLock.tryRun("order-1") {})
+    }
+
+    @Test
+    fun `processIncrementalBatches should skip an order that another instance is processing`() {
+        // Given an order that is ready for its first batch
+        val orderId = "test-order-batch-locked"
+        saveConcepts(1)
+        saveOrder(orderId, UnionGraphOrder.GraphStatus.PROCESSING, processingState = UnionGraphProcessingState())
+
+        // When another instance holds the lock
+        unionGraphOrderLock.tryRun(orderId) { newProcessor().processIncrementalBatches() }
+
+        // Then no batch is processed until the lock is released
+        assertEquals(0, unionGraphResourceSnapshotRepository.count())
+        newProcessor().processIncrementalBatches()
+        assertEquals(1, unionGraphResourceSnapshotRepository.count())
+    }
+
+    @Test
+    fun `processOrderAsync should not start a build while a batch is still running`() {
+        // Given an order that was reset while a batch was running
+        val orderId = "test-order-build-locked"
+        saveOrder(orderId, UnionGraphOrder.GraphStatus.PENDING)
+
+        // When the batch still holds the lock
+        unionGraphOrderLock.tryRun(orderId) { newProcessor().processOrderAsync(orderId) }
+
+        // Then the order stays PENDING until the lock is released
+        assertEquals(UnionGraphOrder.GraphStatus.PENDING, statusOf(orderId))
+        newProcessor().processOrderAsync(orderId)
+        assertEquals(UnionGraphOrder.GraphStatus.PROCESSING, statusOf(orderId))
+    }
+
+    @Test
+    fun `two instances should create each snapshot once`() {
+        // Given an order with several batches of resources
+        val orderId = "test-order-two-instances"
+        val resourceCount = 120
+        saveConcepts(resourceCount)
+        saveOrder(orderId, UnionGraphOrder.GraphStatus.PROCESSING, processingState = UnionGraphProcessingState())
+
+        // When two instances process batches at the same time until the order is completed
+        val barrier = CyclicBarrier(2)
+        val instances = List(2) { newProcessor() }
+        var rounds = 0
+        while (statusOf(orderId) == UnionGraphOrder.GraphStatus.PROCESSING && rounds++ < 20) {
+            instances
+                .map { instance ->
+                    CompletableFuture.runAsync {
+                        barrier.await(10, TimeUnit.SECONDS)
+                        instance.processIncrementalBatches()
+                    }
+                }.forEach { it.get(30, TimeUnit.SECONDS) }
+        }
+
+        // Then the order is completed with one snapshot per resource
+        assertEquals(UnionGraphOrder.GraphStatus.COMPLETED, statusOf(orderId))
+        val snapshots = unionGraphResourceSnapshotRepository.findAll()
+        assertEquals(resourceCount, snapshots.size)
+        assertEquals(resourceCount, snapshots.map { it.resourceId }.distinct().size)
+    }
+
+    private fun saveConcepts(count: Int) {
+        resourceRepository.saveAll(
+            (1..count).map {
+                ResourceEntity(
+                    id = "concept-$it",
+                    resourceType = ResourceType.CONCEPT.name,
+                    resourceGraphData = "<https://example.com/$it> a <http://www.w3.org/2004/02/skos/core#Concept> .",
+                    resourceGraphFormat = "TURTLE",
+                    uri = "https://example.com/$it",
+                    timestamp = 1L,
+                )
+            },
+        )
+    }
+
     // Created here instead of autowired, since the Spring bean would start its scheduled jobs
-    private fun newProcessor() = UnionGraphProcessor(unionGraphService, unionGraphOrderRepository)
+    private fun newProcessor() = UnionGraphProcessor(unionGraphService, unionGraphOrderRepository, unionGraphOrderLock)
 
     private fun statusOf(orderId: String) = unionGraphOrderRepository.findById(orderId).get().status
 
@@ -824,6 +936,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
         status: UnionGraphOrder.GraphStatus,
         processedHoursAgo: Long? = null,
         lockedHoursAgo: Long? = null,
+        processingState: UnionGraphProcessingState? = null,
     ) {
         unionGraphOrderRepository.save(
             UnionGraphOrder(
@@ -835,6 +948,8 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
                 processedAt = processedHoursAgo?.let { Instant.now().minus(it, ChronoUnit.HOURS) },
                 lockedBy = lockedHoursAgo?.let { "crashed-instance" },
                 lockedAt = lockedHoursAgo?.let { Instant.now().minus(it, ChronoUnit.HOURS) },
+                processingStartedAt = processingState?.let { Instant.now() },
+                processingState = processingState,
             ),
         )
     }

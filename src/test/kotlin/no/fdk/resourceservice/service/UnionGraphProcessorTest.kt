@@ -13,16 +13,23 @@ import java.time.temporal.ChronoUnit
 class UnionGraphProcessorTest {
     private lateinit var unionGraphService: UnionGraphService
     private lateinit var unionGraphOrderRepository: UnionGraphOrderRepository
+    private lateinit var unionGraphOrderLock: UnionGraphOrderLock
     private lateinit var unionGraphProcessor: UnionGraphProcessor
 
     @BeforeEach
     fun setUp() {
         unionGraphService = mockk(relaxed = true)
         unionGraphOrderRepository = mockk(relaxed = true)
+        unionGraphOrderLock = mockk()
+        every { unionGraphOrderLock.tryRun(any(), any()) } answers {
+            secondArg<() -> Unit>().invoke()
+            true
+        }
         unionGraphProcessor =
             UnionGraphProcessor(
                 unionGraphService,
                 unionGraphOrderRepository,
+                unionGraphOrderLock,
             )
     }
 

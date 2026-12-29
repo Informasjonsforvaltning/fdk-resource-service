@@ -22,6 +22,7 @@ import java.time.temporal.ChronoUnit
 class UnionGraphProcessor(
     private val unionGraphService: UnionGraphService,
     private val unionGraphOrderRepository: UnionGraphOrderRepository,
+    private val unionGraphOrderLock: UnionGraphOrderLock,
 ) {
     private val logger = LoggerFactory.getLogger(UnionGraphProcessor::class.java)
 
@@ -116,7 +117,11 @@ class UnionGraphProcessor(
                 logger.warn("Order {} not found when trying to process asynchronously", orderId)
                 return
             }
-            unionGraphService.processOrder(order, instanceId)
+            // Don't start a new build while a batch from the previous build is still running
+            val processed = unionGraphOrderLock.tryRun(orderId) { unionGraphService.processOrder(order, instanceId) }
+            if (!processed) {
+                logger.info("Order {} is locked by another instance or a running batch, not starting a build now", orderId)
+            }
         } catch (e: Exception) {
             logger.error("Error processing order {} asynchronously", orderId, e)
             try {
@@ -137,6 +142,8 @@ class UnionGraphProcessor(
      * This processes the oldest PROCESSING order (by created_at) that has a processing_state,
      * allowing resumable batch processing that prevents OutOfMemoryError.
      * Only one batch is processed per scheduler run to minimize memory usage.
+     *
+     * The order is locked while the batch runs. If another instance has the lock, this run is skipped.
      */
     @Scheduled(fixedDelay = 10000) // 10 seconds
     fun processIncrementalBatches() {
@@ -169,7 +176,15 @@ class UnionGraphProcessor(
             )
 
             try {
-                val shouldContinue = unionGraphService.processNextBatch(oldestOrder.id)
+                var shouldContinue = true
+                val processed =
+                    unionGraphOrderLock.tryRun(oldestOrder.id) {
+                        shouldContinue = unionGraphService.processNextBatch(oldestOrder.id)
+                    }
+                if (!processed) {
+                    logger.debug("Order {} is being processed by another instance, skipping", oldestOrder.id)
+                    return
+                }
                 logger.info("processNextBatch returned shouldContinue={} for order {}", shouldContinue, oldestOrder.id)
                 if (!shouldContinue) {
                     // Order is complete or failed, call webhook if configured
