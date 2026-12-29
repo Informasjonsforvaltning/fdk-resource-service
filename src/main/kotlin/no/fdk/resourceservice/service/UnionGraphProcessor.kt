@@ -59,8 +59,8 @@ class UnionGraphProcessor(
         try {
             logger.debug("Scheduler running: checking for pending orders")
 
-            // Lock timeout: release locks older than 48 hours (in case of crashed instances)
-            val lockTimeout = Instant.now().minus(48, ChronoUnit.HOURS)
+            // Lock timeout: release old locks (in case of crashed instances)
+            val lockTimeout = Instant.now().minus(LOCK_TIMEOUT_HOURS, ChronoUnit.HOURS)
 
             // Calculate how many orders we can process based on thread pool capacity
             // Fetch up to maxPoolSize orders per cycle to match thread pool capacity
@@ -200,7 +200,7 @@ class UnionGraphProcessor(
      * affected by TTL expiration.
      *
      * Note: This method is NOT transactional because:
-     * 1. Each repository method (resetToPending) is already @Transactional
+     * 1. The repository method (resetExpiredToPending) is already @Transactional
      * 2. We want each order reset to be independent (if one fails, others should still succeed)
      * 3. Avoids long-running transactions that could cause issues
      */
@@ -223,16 +223,16 @@ class UnionGraphProcessor(
                 // Calculate when the order should be updated
                 val nextUpdateTime = order.processedAt!!.plus(order.updateTtlHours.toLong(), ChronoUnit.HOURS)
 
-                // If the TTL has expired, reset to PENDING
-                if (!now.isBefore(nextUpdateTime)) {
+                // If the TTL has expired, reset to PENDING.
+                // The update checks this again, in case another instance has reset the order since we read it.
+                if (!now.isBefore(nextUpdateTime) && unionGraphOrderRepository.resetExpiredToPending(order.id) > 0) {
                     logger.info(
-                        "Order {} TTL expired (processed at {}, TTL {} hours, next update was {}), resetting to PENDING",
+                        "Order {} TTL expired (processed at {}, TTL {} hours, next update was {}), reset to PENDING",
                         order.id,
                         order.processedAt,
                         order.updateTtlHours,
                         nextUpdateTime,
                     )
-                    unionGraphOrderRepository.resetToPending(order.id)
                     expiredCount++
                 }
             }
@@ -255,41 +255,49 @@ class UnionGraphProcessor(
      * (the lock timeout), to avoid interfering with long-running graph building operations.
      *
      * Note: This method is NOT transactional because:
-     * 1. Each repository method (releaseLock, resetToPending) is already @Transactional
+     * 1. The repository method (resetStaleToPending) is already @Transactional
      * 2. We want each order cleanup to be independent (if one fails, others should still succeed)
      * 3. Avoids long-running transactions that could cause issues
      */
     @Scheduled(fixedDelay = 600000) // 10 minutes
     fun cleanupStaleLocks() {
         try {
-            // Use 48 hours as the lock timeout (matching processPendingOrders)
-            val lockTimeout = Instant.now().minus(48, ChronoUnit.HOURS)
-            logger.debug("Cleaning up stale locks older than {} (48 hours)", lockTimeout)
+            val lockTimeout = Instant.now().minus(LOCK_TIMEOUT_HOURS, ChronoUnit.HOURS)
+            logger.debug("Cleaning up stale locks older than {} ({} hours)", lockTimeout, LOCK_TIMEOUT_HOURS)
 
-            // Find orders that are locked but haven't been updated recently
-            // Only reset to PENDING if locked for more than 48 hours
+            // Find orders that have been locked for longer than the timeout
             val staleOrders =
                 unionGraphOrderRepository
                     .findByStatus(UnionGraphOrder.GraphStatus.PROCESSING.name)
                     .filter { it.lockedAt?.isBefore(lockTimeout) == true }
 
+            var releasedCount = 0
             for (order in staleOrders) {
-                logger.warn(
-                    "Releasing stale lock on order {} (locked by {} at {}, locked for more than 48 hours)",
-                    order.id,
-                    order.lockedBy,
-                    order.lockedAt,
-                )
-                unionGraphOrderRepository.releaseLock(order.id)
-                // Reset status to PENDING so it can be retried
-                unionGraphOrderRepository.resetToPending(order.id)
+                // The update checks the lock again, in case another instance has reset the order since we read it
+                if (unionGraphOrderRepository.resetStaleToPending(order.id, LOCK_TIMEOUT_HOURS) > 0) {
+                    logger.warn(
+                        "Released stale lock on order {} and reset it to PENDING (locked by {} at {}, more than {} hours ago)",
+                        order.id,
+                        order.lockedBy,
+                        order.lockedAt,
+                        LOCK_TIMEOUT_HOURS,
+                    )
+                    releasedCount++
+                }
             }
 
-            if (staleOrders.isNotEmpty()) {
-                logger.info("Released {} stale locks (locked for more than 48 hours)", staleOrders.size)
+            if (releasedCount > 0) {
+                logger.info("Released {} stale locks", releasedCount)
             }
         } catch (e: Exception) {
             logger.error("Error in cleanupStaleLocks", e)
         }
+    }
+
+    private companion object {
+        /**
+         * Locks older than this are considered abandoned by a crashed instance.
+         */
+        const val LOCK_TIMEOUT_HOURS = 48L
     }
 }

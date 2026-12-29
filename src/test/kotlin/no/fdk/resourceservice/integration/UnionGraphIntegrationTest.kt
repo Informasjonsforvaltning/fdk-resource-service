@@ -11,6 +11,7 @@ import no.fdk.resourceservice.repository.ResourceRepository
 import no.fdk.resourceservice.repository.UnionGraphOrderRepository
 import no.fdk.resourceservice.repository.UnionGraphResourceSnapshotRepository
 import no.fdk.resourceservice.service.ResourceService
+import no.fdk.resourceservice.service.UnionGraphProcessor
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -713,21 +714,30 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
 
     /**
      * Runs a batch that reads the order as PROCESSING, and commits a reset to PENDING before the batch
-     * updates the status. The uncommitted reset holds the row lock, so the batch has to wait for it.
+     * updates the status.
      */
-    private fun processNextBatchWhileResetting(orderId: String): Boolean {
-        val batch =
+    private fun processNextBatchWhileResetting(orderId: String): Boolean = runWhileCommitting(
+        change = { unionGraphOrderRepository.resetToPending(orderId) },
+        action = { unionGraphService.processNextBatch(orderId) },
+    )
+
+    /**
+     * Runs an action that reads an order before a change to it is committed, and updates it afterwards.
+     * The uncommitted change holds the row lock, so the action has to wait for it.
+     */
+    private fun <T> runWhileCommitting(change: () -> Unit, action: () -> T): T {
+        val future =
             transactionTemplate.execute {
-                unionGraphOrderRepository.resetToPending(orderId)
-                val future = CompletableFuture.supplyAsync { unionGraphService.processNextBatch(orderId) }
+                change()
+                val future = CompletableFuture.supplyAsync { action() }
                 val deadline = Instant.now().plusSeconds(10)
                 while (!isWaitingForRowLock()) {
-                    assertTrue(Instant.now().isBefore(deadline), "The batch should wait for the reset to commit")
+                    assertTrue(Instant.now().isBefore(deadline), "The action should wait for the change to commit")
                     Thread.sleep(20)
                 }
                 future
             }
-        return batch!!.get(10, TimeUnit.SECONDS)
+        return future!!.get(10, TimeUnit.SECONDS)
     }
 
     private fun isWaitingForRowLock(): Boolean {
@@ -736,6 +746,97 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
                 .createNativeQuery("SELECT COUNT(*) FROM pg_locks WHERE NOT granted")
                 .singleResult as Number
         return waiting.toLong() > 0
+    }
+
+    @Test
+    fun `processExpiredOrders should only reset completed orders with an expired TTL`() {
+        // Given one expired order and one that was completed recently
+        saveOrder("test-order-expired", UnionGraphOrder.GraphStatus.COMPLETED, processedHoursAgo = 25)
+        saveOrder("test-order-not-expired", UnionGraphOrder.GraphStatus.COMPLETED, processedHoursAgo = 23)
+
+        // When
+        newProcessor().processExpiredOrders()
+
+        // Then
+        assertEquals(UnionGraphOrder.GraphStatus.PENDING, statusOf("test-order-expired"))
+        assertEquals(UnionGraphOrder.GraphStatus.COMPLETED, statusOf("test-order-not-expired"))
+    }
+
+    @Test
+    fun `processExpiredOrders should not reset an order that another instance has restarted`() {
+        // Given an expired order
+        val orderId = "test-order-expired-restarted"
+        saveOrder(orderId, UnionGraphOrder.GraphStatus.COMPLETED, processedHoursAgo = 25)
+
+        // When another instance restarts it after this instance has read it as expired
+        runWhileCommitting(change = { restart(orderId) }, action = { newProcessor().processExpiredOrders() })
+
+        // Then the new build is left alone
+        val order = unionGraphOrderRepository.findById(orderId).get()
+        assertEquals(UnionGraphOrder.GraphStatus.PROCESSING, order.status)
+        assertEquals("other-instance", order.lockedBy)
+    }
+
+    @Test
+    fun `cleanupStaleLocks should only reset orders with a stale lock`() {
+        // Given one order with a stale lock and one that was locked recently
+        saveOrder("test-order-stale", UnionGraphOrder.GraphStatus.PROCESSING, lockedHoursAgo = 49)
+        saveOrder("test-order-not-stale", UnionGraphOrder.GraphStatus.PROCESSING, lockedHoursAgo = 47)
+
+        // When
+        newProcessor().cleanupStaleLocks()
+
+        // Then
+        val staleOrder = unionGraphOrderRepository.findById("test-order-stale").get()
+        assertEquals(UnionGraphOrder.GraphStatus.PENDING, staleOrder.status)
+        assertNull(staleOrder.lockedBy)
+        assertNull(staleOrder.lockedAt)
+        assertEquals(UnionGraphOrder.GraphStatus.PROCESSING, statusOf("test-order-not-stale"))
+    }
+
+    @Test
+    fun `cleanupStaleLocks should not reset an order that another instance has restarted`() {
+        // Given an order with a stale lock
+        val orderId = "test-order-stale-restarted"
+        saveOrder(orderId, UnionGraphOrder.GraphStatus.PROCESSING, lockedHoursAgo = 49)
+
+        // When another instance restarts it after this instance has read the lock as stale
+        runWhileCommitting(change = { restart(orderId) }, action = { newProcessor().cleanupStaleLocks() })
+
+        // Then the new build is left alone
+        val order = unionGraphOrderRepository.findById(orderId).get()
+        assertEquals(UnionGraphOrder.GraphStatus.PROCESSING, order.status)
+        assertEquals("other-instance", order.lockedBy)
+    }
+
+    // Created here instead of autowired, since the Spring bean would start its scheduled jobs
+    private fun newProcessor() = UnionGraphProcessor(unionGraphService, unionGraphOrderRepository)
+
+    private fun statusOf(orderId: String) = unionGraphOrderRepository.findById(orderId).get().status
+
+    private fun restart(orderId: String) {
+        unionGraphOrderRepository.resetToPending(orderId)
+        unionGraphOrderRepository.lockOrderForProcessing(orderId, "other-instance")
+    }
+
+    private fun saveOrder(
+        orderId: String,
+        status: UnionGraphOrder.GraphStatus,
+        processedHoursAgo: Long? = null,
+        lockedHoursAgo: Long? = null,
+    ) {
+        unionGraphOrderRepository.save(
+            UnionGraphOrder(
+                id = orderId,
+                name = "Test Order",
+                status = status,
+                resourceTypes = listOf("CONCEPT"),
+                updateTtlHours = 24,
+                processedAt = processedHoursAgo?.let { Instant.now().minus(it, ChronoUnit.HOURS) },
+                lockedBy = lockedHoursAgo?.let { "crashed-instance" },
+                lockedAt = lockedHoursAgo?.let { Instant.now().minus(it, ChronoUnit.HOURS) },
+            ),
+        )
     }
 
     @Test

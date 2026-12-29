@@ -107,14 +107,14 @@ class UnionGraphProcessorTest {
         every {
             unionGraphOrderRepository.findByStatus(UnionGraphOrder.GraphStatus.COMPLETED.name)
         } returns listOf(expiredOrder, notExpiredOrder)
-        every { unionGraphOrderRepository.resetToPending(any()) } returns 1
+        every { unionGraphOrderRepository.resetExpiredToPending(any()) } returns 1
 
         // When
         unionGraphProcessor.processExpiredOrders()
 
         // Then
-        verify { unionGraphOrderRepository.resetToPending("expired-order") }
-        verify(exactly = 0) { unionGraphOrderRepository.resetToPending("not-expired-order") }
+        verify { unionGraphOrderRepository.resetExpiredToPending("expired-order") }
+        verify(exactly = 0) { unionGraphOrderRepository.resetExpiredToPending("not-expired-order") }
     }
 
     @Test
@@ -137,7 +137,7 @@ class UnionGraphProcessorTest {
         unionGraphProcessor.processExpiredOrders()
 
         // Then
-        verify(exactly = 0) { unionGraphOrderRepository.resetToPending(any()) }
+        verify(exactly = 0) { unionGraphOrderRepository.resetExpiredToPending(any()) }
     }
 
     @Test
@@ -163,16 +163,14 @@ class UnionGraphProcessorTest {
         every {
             unionGraphOrderRepository.findByStatus(UnionGraphOrder.GraphStatus.PROCESSING.name)
         } returns listOf(staleOrder, freshOrder)
-        every { unionGraphOrderRepository.releaseLock(any()) } returns 1
-        every { unionGraphOrderRepository.resetToPending(any()) } returns 1
+        every { unionGraphOrderRepository.resetStaleToPending(any(), any()) } returns 1
 
         // When
         unionGraphProcessor.cleanupStaleLocks()
 
         // Then
-        verify { unionGraphOrderRepository.releaseLock("stale-order") }
-        verify { unionGraphOrderRepository.resetToPending("stale-order") }
-        verify(exactly = 0) { unionGraphOrderRepository.releaseLock("fresh-order") }
+        verify { unionGraphOrderRepository.resetStaleToPending("stale-order", 48) }
+        verify(exactly = 0) { unionGraphOrderRepository.resetStaleToPending("fresh-order", any()) }
     }
 
     @Test
@@ -195,7 +193,7 @@ class UnionGraphProcessorTest {
         unionGraphProcessor.cleanupStaleLocks()
 
         // Then
-        verify(exactly = 0) { unionGraphOrderRepository.releaseLock(any()) }
+        verify(exactly = 0) { unionGraphOrderRepository.resetStaleToPending(any(), any()) }
     }
 
     @Test

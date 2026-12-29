@@ -162,24 +162,7 @@ interface UnionGraphOrderRepository : JpaRepository<UnionGraphOrder, String> {
     fun updateProcessingState(@Param("id") id: String, @Param("processingState") processingState: String): Int
 
     /**
-     * Releases the lock on an order (for cleanup or retry).
-     */
-    @Modifying(clearAutomatically = true)
-    @Transactional
-    @Query(
-        value = """
-        UPDATE union_graphs 
-        SET locked_by = NULL, 
-            locked_at = NULL,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = :id
-    """,
-        nativeQuery = true,
-    )
-    fun releaseLock(@Param("id") id: String): Int
-
-    /**
-     * Resets the status of an order to PENDING (for retry after stale lock cleanup or failed order retry).
+     * Resets the status of an order to PENDING (for manual retry), whatever its current status.
      * Also clears the error message and releases any locks.
      */
     @Modifying(clearAutomatically = true)
@@ -197,6 +180,56 @@ interface UnionGraphOrderRepository : JpaRepository<UnionGraphOrder, String> {
         nativeQuery = true,
     )
     fun resetToPending(@Param("id") id: String): Int
+
+    /**
+     * Resets a completed order to PENDING, but only if its TTL has expired.
+     * An order that another instance has already reset or rebuilt is left alone.
+     *
+     * @return Number of rows affected (0 if the order is no longer completed and expired)
+     */
+    @Modifying(clearAutomatically = true)
+    @Transactional
+    @Query(
+        value = """
+        UPDATE union_graphs
+        SET status = 'PENDING',
+            error_message = NULL,
+            locked_by = NULL,
+            locked_at = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = :id
+        AND status = 'COMPLETED'
+        AND update_ttl_hours > 0
+        AND processed_at + update_ttl_hours * INTERVAL '1 hour' <= CURRENT_TIMESTAMP
+    """,
+        nativeQuery = true,
+    )
+    fun resetExpiredToPending(@Param("id") id: String): Int
+
+    /**
+     * Releases a stale lock and resets the order to PENDING, but only if it is still being processed
+     * and has been locked for longer than the timeout.
+     * An order that another instance has already reset or restarted is left alone.
+     *
+     * @return Number of rows affected (0 if the order no longer has a stale lock)
+     */
+    @Modifying(clearAutomatically = true)
+    @Transactional
+    @Query(
+        value = """
+        UPDATE union_graphs
+        SET status = 'PENDING',
+            error_message = NULL,
+            locked_by = NULL,
+            locked_at = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = :id
+        AND status = 'PROCESSING'
+        AND locked_at < CURRENT_TIMESTAMP - CAST(:lockTimeoutHours AS integer) * INTERVAL '1 hour'
+    """,
+        nativeQuery = true,
+    )
+    fun resetStaleToPending(@Param("id") id: String, @Param("lockTimeoutHours") lockTimeoutHours: Long): Int
 
     /**
      * Finds orders by status.
