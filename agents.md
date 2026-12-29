@@ -279,10 +279,19 @@ methods on `UnionGraphSnapshotBuilder`, not on the facade.
 - `cleanupStaleLocks()` - Cleans up stale locks
 
 **Distributed Processing**:
-- Uses database-level locking (`FOR UPDATE SKIP LOCKED`)
-- Instance ID tracking for distributed environments
-- Lock timeout of 48 hours for crashed instances
-- Prevents multiple instances from processing the same order
+- Several instances can run at the same time without processing the same batch twice
+- `UnionGraphOrderLock` (`UnionGraphOrderLock.kt`) holds a Postgres advisory lock per order while a build is
+  started or a batch is processed. If the lock is taken, the instance skips the order until its next run.
+  Postgres releases the lock if the instance crashes.
+- All instances work on the oldest `PROCESSING` order, so more instances do not build graphs in parallel
+- An order is claimed with an update that requires status `PENDING`, so only one instance can start a build.
+  The same update clears `processing_state`, so a batch never sees the state of the previous build.
+- These status changes also check the current status in the update itself:
+  - Batches only complete or fail orders that are still `PROCESSING`
+  - The TTL job only resets orders that are still `COMPLETED` and expired
+  - The stale lock job only resets orders that are still `PROCESSING` and were claimed more than 48 hours ago
+- Manual resets, and errors while starting a build, change the status without checking it
+- `locked_by` and `locked_at` show which instance started the build and when. Any instance can process its batches.
 
 ---
 
@@ -433,7 +442,8 @@ HTTP Response (with content negotiation)
 4. **Error Logging**: Log errors with sufficient context for debugging
 5. **Metrics Collection**: Record metrics for all critical operations
 6. **Circuit Breaker**: Use circuit breakers for external dependencies
-7. **Distributed Locking**: Use database-level locking for distributed processing
+7. **Distributed Locking**: Use database-level locking for distributed processing, and check the expected status in
+   the update itself when changing the status of an order
 
 ---
 
@@ -488,6 +498,14 @@ fun `buildUnionGraph should process resources correctly`() {
 - `UnionGraphBatchProcessor.initializeProcessingState()` - Uses `REQUIRES_NEW`
 - `UnionGraphOrderService.lockOrderInNewTransaction()` / `getOrderInNewTransaction()` - Use `REQUIRES_NEW`
   so the PROCESSING status commits and is visible before/while `UnionGraphBatchProcessor` builds the graph
+- `UnionGraphOrderLock.tryRun()` - Uses a `REQUIRES_NEW` transaction that only holds the advisory lock, and stays
+  open while the action runs. This has some consequences:
+  - The action must handle its own transactions, as `processOrder()` and `processNextBatch()` do. Otherwise its
+    changes are not committed until the lock is released.
+  - Do not replace it with a row lock (`FOR UPDATE`). The action updates the order on another connection and would
+    wait for the row lock forever.
+  - It uses one extra database connection, idle in a transaction. If `idle_in_transaction_session_timeout` is set in
+    Postgres, it must be longer than the slowest batch.
 
 **Why REQUIRES_NEW is Used**:
 - Ensures that union graph building happens in a separate transaction
