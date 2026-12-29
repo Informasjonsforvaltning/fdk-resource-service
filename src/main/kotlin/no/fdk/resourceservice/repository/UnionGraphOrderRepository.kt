@@ -66,6 +66,10 @@ interface UnionGraphOrderRepository : JpaRepository<UnionGraphOrder, String> {
 
     /**
      * Locks an order for processing by a specific instance.
+     *
+     * Also clears the processing state from any previous build. Otherwise a batch run between this update
+     * and the initialization of the new state could see the old, complete state, mark the order as
+     * completed and delete its snapshots.
      */
     @Modifying(clearAutomatically = true)
     @Transactional
@@ -76,6 +80,7 @@ interface UnionGraphOrderRepository : JpaRepository<UnionGraphOrder, String> {
             locked_by = :lockedBy, 
             locked_at = CURRENT_TIMESTAMP,
             processing_started_at = CURRENT_TIMESTAMP,
+            processing_state = NULL,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = :id AND status = 'PENDING'
     """,

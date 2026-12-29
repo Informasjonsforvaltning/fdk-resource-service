@@ -4,7 +4,9 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import jakarta.persistence.EntityManager
 import no.fdk.resourceservice.model.ResourceType
 import no.fdk.resourceservice.model.UnionGraphOrder
+import no.fdk.resourceservice.model.UnionGraphProcessingState
 import no.fdk.resourceservice.model.UnionGraphResourceFilters
+import no.fdk.resourceservice.model.UnionGraphResourceSnapshot
 import no.fdk.resourceservice.repository.ResourceRepository
 import no.fdk.resourceservice.repository.UnionGraphOrderRepository
 import no.fdk.resourceservice.repository.UnionGraphResourceSnapshotRepository
@@ -613,6 +615,43 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
     }
 
     @Test
+    fun `processNextBatch should keep existing snapshots when a rebuild is locked but not initialized`() {
+        // Given a previously completed order that has been reset for a rebuild
+        val orderId = "test-order-rebuild-not-initialized"
+        transactionTemplate.executeWithoutResult {
+            unionGraphOrderRepository.save(
+                UnionGraphOrder(
+                    id = orderId,
+                    name = "Test Order Rebuild",
+                    status = UnionGraphOrder.GraphStatus.PENDING,
+                    resourceTypes = listOf("CONCEPT"),
+                    processingState = UnionGraphProcessingState(currentResourceTypeIndex = 1, processedCount = 1),
+                ),
+            )
+            unionGraphResourceSnapshotRepository.save(
+                UnionGraphResourceSnapshot(
+                    unionGraphId = orderId,
+                    resourceId = "concept-1",
+                    resourceType = "CONCEPT",
+                    resourceGraphData = "<rdf/>",
+                    createdAt = Instant.now().minus(1, ChronoUnit.DAYS),
+                ),
+            )
+        }
+
+        // If a batch runs after the order is locked, but before its new state is initialized
+        assertTrue(unionGraphService.lockOrderInNewTransaction(orderId, "test-instance"))
+        val shouldContinue = unionGraphService.processNextBatch(orderId)
+
+        // Then the batch is skipped and the previous build is still available
+        assertFalse(shouldContinue)
+        val order = unionGraphOrderRepository.findById(orderId).get()
+        assertEquals(UnionGraphOrder.GraphStatus.PROCESSING, order.status)
+        assertNull(order.processingState, "State from the previous build should be cleared")
+        assertEquals(1, unionGraphResourceSnapshotRepository.count(), "Existing snapshots should be kept")
+    }
+
+    @Test
     fun `getOrderInNewTransaction should return PROCESSING status after locking`() {
         // Given - simulate controller creating an order (commits to database in separate transaction)
         val orderId: String =
@@ -1131,7 +1170,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
         entityManager
             .createNativeQuery(
                 """
-            INSERT INTO union_graph_resource_snapshots 
+            INSERT INTO union_graph_resource_snapshots
             (union_graph_id, resource_id, resource_type, resource_graph_data, resource_graph_format, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
@@ -1148,7 +1187,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
         entityManager
             .createNativeQuery(
                 """
-            INSERT INTO union_graph_resource_snapshots 
+            INSERT INTO union_graph_resource_snapshots
             (union_graph_id, resource_id, resource_type, resource_graph_data, resource_graph_format, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
@@ -1166,7 +1205,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
         entityManager
             .createNativeQuery(
                 """
-            INSERT INTO union_graph_resource_snapshots 
+            INSERT INTO union_graph_resource_snapshots
             (union_graph_id, resource_id, resource_type, resource_graph_data, resource_graph_format, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
@@ -1183,7 +1222,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
         entityManager
             .createNativeQuery(
                 """
-            INSERT INTO union_graph_resource_snapshots 
+            INSERT INTO union_graph_resource_snapshots
             (union_graph_id, resource_id, resource_type, resource_graph_data, resource_graph_format, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
@@ -1277,7 +1316,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
         entityManager
             .createNativeQuery(
                 """
-            INSERT INTO union_graph_resource_snapshots 
+            INSERT INTO union_graph_resource_snapshots
             (union_graph_id, resource_id, resource_type, resource_graph_data, resource_graph_format, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
@@ -1295,7 +1334,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
         entityManager
             .createNativeQuery(
                 """
-            INSERT INTO union_graph_resource_snapshots 
+            INSERT INTO union_graph_resource_snapshots
             (union_graph_id, resource_id, resource_type, resource_graph_data, resource_graph_format, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
@@ -1563,7 +1602,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$datasetUri> a dcat:Dataset ;
                 dcat:title "Test Dataset" ;
                 dct:isPartOf <$catalogUri> .
@@ -1575,12 +1614,12 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-            
+
             <$catalogUri> a dcat:Catalog ;
                 dcat:title "Test Catalog" ;
                 dct:description "Catalog description" ;
                 dcat:dataset <$datasetUri> .
-            
+
             <$catalogRecordUri> a dcat:CatalogRecord ;
                 dct:modified "2024-01-01"^^xsd:date ;
                 dct:conformsTo <$catalogUri> .
@@ -1673,11 +1712,11 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$datasetUri> a dcat:Dataset ;
                 dcat:title "Legacy Dataset" ;
                 dct:isPartOf <$catalogUri> .
-            
+
             <$catalogUri> a dcat:Catalog ;
                 dcat:title "Legacy Catalog" .
             """.trimIndent()
@@ -1737,7 +1776,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$datasetUri> a dcat:Dataset ;
                 dcat:title "Test Dataset" ;
                 dct:isPartOf <$catalogUri> .
@@ -1750,11 +1789,11 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix dct: <http://purl.org/dc/terms/> .
             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
             @prefix foaf: <http://xmlns.com/foaf/0.1/> .
-            
+
             <$catalogUri> a dcat:Catalog ;
                 dcat:title "Test Catalog" ;
                 dct:description "Catalog description" .
-            
+
             <$catalogRecordUri> a dcat:CatalogRecord ;
                 dct:modified "2024-01-01"^^xsd:date ;
                 dct:conformsTo <$catalogUri> ;
@@ -1843,7 +1882,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$regularDatasetUri> a dcat:Dataset ;
                 dcat:title "Regular Dataset" ;
                 dct:description "This is a regular dataset" .
@@ -1854,7 +1893,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$seriesDatasetUri> a dcat:DatasetSeries ;
                 dcat:title "Dataset Series" ;
                 dct:description "This is a dataset series" .
@@ -1949,7 +1988,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$regularDatasetUri> a dcat:Dataset ;
                 dcat:title "Regular Dataset 2" ;
                 dct:description "This is a regular dataset" .
@@ -1960,7 +1999,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$seriesDatasetUri> a dcat:DatasetSeries ;
                 dcat:title "Dataset Series 2" ;
                 dct:description "This is a dataset series" .
@@ -2051,7 +2090,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$regularDatasetUri> a dcat:Dataset ;
                 dcat:title "Regular Dataset 3" ;
                 dct:description "This is a regular dataset" .
@@ -2062,7 +2101,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$seriesDatasetUri> a dcat:DatasetSeries ;
                 dcat:title "Dataset Series 3" ;
                 dct:description "This is a dataset series" .
@@ -2163,7 +2202,7 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
             @prefix dcat: <http://www.w3.org/ns/dcat#> .
             @prefix dct: <http://purl.org/dc/terms/> .
-            
+
             <$multiTypeDatasetUri> a dcat:Dataset, dcat:DatasetSeries ;
                 dcat:title "Multi-Type Dataset" ;
                 dct:description "This dataset has both Dataset and DatasetSeries types" .

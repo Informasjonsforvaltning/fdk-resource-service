@@ -129,8 +129,9 @@ class UnionGraphBatchProcessor(
         val state =
             order.processingState
                 ?: run {
-                    logger.warn("Order {} has null processing state, cannot process batch", orderId)
-                    return false // Should not happen if initialized correctly
+                    // Expected briefly between locking the order and initializing its state
+                    logger.debug("Order {} has no processing state yet, skipping", orderId)
+                    return false
                 }
 
         try {
