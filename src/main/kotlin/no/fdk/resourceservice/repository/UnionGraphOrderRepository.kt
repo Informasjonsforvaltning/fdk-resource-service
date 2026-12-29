@@ -89,7 +89,10 @@ interface UnionGraphOrderRepository : JpaRepository<UnionGraphOrder, String> {
     fun lockOrderForProcessing(@Param("id") id: String, @Param("lockedBy") lockedBy: String): Int
 
     /**
-     * Updates the order as completed.
+     * Marks the order as completed, but only if it is still being processed.
+     * An order that was reset during a batch is left alone.
+     *
+     * @return Number of rows affected (0 if the order is no longer PROCESSING)
      */
     @Modifying(clearAutomatically = true)
     @Transactional
@@ -99,7 +102,7 @@ interface UnionGraphOrderRepository : JpaRepository<UnionGraphOrder, String> {
         SET status = 'COMPLETED', 
             processed_at = CURRENT_TIMESTAMP,
             updated_at = CURRENT_TIMESTAMP
-        WHERE id = :id
+        WHERE id = :id AND status = 'PROCESSING'
     """,
         nativeQuery = true,
     )
@@ -121,6 +124,26 @@ interface UnionGraphOrderRepository : JpaRepository<UnionGraphOrder, String> {
         nativeQuery = true,
     )
     fun markAsFailed(@Param("id") id: String, @Param("errorMessage") errorMessage: String): Int
+
+    /**
+     * Marks the order as failed with an error message, but only if it is still being processed.
+     * An order that was reset or completed during a batch is left alone.
+     *
+     * @return Number of rows affected (0 if the order is no longer PROCESSING)
+     */
+    @Modifying(clearAutomatically = true)
+    @Transactional
+    @Query(
+        value = """
+        UPDATE union_graphs
+        SET status = 'FAILED',
+            error_message = :errorMessage,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = :id AND status = 'PROCESSING'
+    """,
+        nativeQuery = true,
+    )
+    fun markAsFailedIfProcessing(@Param("id") id: String, @Param("errorMessage") errorMessage: String): Int
 
     /**
      * Updates the processing state for an order.

@@ -150,18 +150,17 @@ class UnionGraphBatchProcessor(
                 // Check if any resources were actually processed
                 if (state.processedCount == 0L) {
                     // No resources found - mark as failed
-                    unionGraphOrderRepository.markAsFailed(
-                        orderId,
-                        "No resources found for the specified resource types and filters",
-                    )
-                    metricsService.recordOrderFailed("no_resources_found")
-                    metricsService.stopProcessingProgress(orderId)
-                    logger.warn("Union graph order {} failed: No resources found", orderId)
+                    failBatch(orderId, "No resources found for the specified resource types and filters", "no_resources_found")
                     return false
                 }
 
-                // Mark as completed
-                unionGraphOrderRepository.markAsCompleted(orderId)
+                // Mark as completed, unless the order was reset while this batch was running.
+                // In that case the old snapshots must be kept until the new build completes.
+                if (unionGraphOrderRepository.markAsCompleted(orderId) == 0) {
+                    logger.info("Order {} is no longer PROCESSING, not marking it as completed", orderId)
+                    metricsService.stopProcessingProgress(orderId)
+                    return false
+                }
 
                 // Clean up old snapshots created before this build started
                 // This ensures old snapshots remained accessible during the build
@@ -325,14 +324,22 @@ class UnionGraphBatchProcessor(
             return true // Continue processing
         } catch (e: Exception) {
             logger.error("Error processing batch for order {}", orderId, e)
-            unionGraphOrderRepository.markAsFailed(
-                orderId,
-                "Error processing batch: ${e.message}",
-            )
-            metricsService.recordOrderFailed("batch_processing_error")
-            metricsService.stopProcessingProgress(orderId)
+            failBatch(orderId, "Error processing batch: ${e.message}", "batch_processing_error")
             return false
         }
+    }
+
+    /**
+     * Marks an order as failed from a batch, unless it was reset or completed while the batch was running.
+     */
+    private fun failBatch(orderId: String, errorMessage: String, metricReason: String) {
+        if (unionGraphOrderRepository.markAsFailedIfProcessing(orderId, errorMessage) > 0) {
+            metricsService.recordOrderFailed(metricReason)
+            logger.warn("Union graph order {} failed: {}", orderId, errorMessage)
+        } else {
+            logger.info("Order {} is no longer PROCESSING, not marking it as failed", orderId)
+        }
+        metricsService.stopProcessingProgress(orderId)
     }
 
     /**

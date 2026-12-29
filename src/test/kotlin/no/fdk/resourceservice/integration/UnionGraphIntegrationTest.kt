@@ -26,6 +26,8 @@ import org.springframework.transaction.support.TransactionTemplate
 import java.sql.Timestamp
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Integration tests for union graph functionality.
@@ -649,6 +651,91 @@ class UnionGraphIntegrationTest : BaseIntegrationTest() {
         assertEquals(UnionGraphOrder.GraphStatus.PROCESSING, order.status)
         assertNull(order.processingState, "State from the previous build should be cleared")
         assertEquals(1, unionGraphResourceSnapshotRepository.count(), "Existing snapshots should be kept")
+    }
+
+    @Test
+    fun `processNextBatch should not complete an order that is reset during the batch`() {
+        // Given an order with all resources processed, and a snapshot from the previous build
+        val orderId = "test-order-reset-before-completed"
+        saveProcessingOrderWithOldSnapshot(orderId, UnionGraphProcessingState(currentResourceTypeIndex = 1, processedCount = 1))
+
+        // When the order is reset while the final batch is running
+        val shouldContinue = processNextBatchWhileResetting(orderId)
+
+        // Then the order still waits for a rebuild and the previous build is still available
+        assertFalse(shouldContinue)
+        val order = unionGraphOrderRepository.findById(orderId).get()
+        assertEquals(UnionGraphOrder.GraphStatus.PENDING, order.status)
+        assertNull(order.processedAt)
+        assertEquals(1, unionGraphResourceSnapshotRepository.count(), "Existing snapshots should be kept")
+    }
+
+    @Test
+    fun `processNextBatch should not fail an order that is reset during the batch`() {
+        // Given an order where no resources were found, which makes the final batch fail
+        val orderId = "test-order-reset-before-failed"
+        saveProcessingOrderWithOldSnapshot(orderId, UnionGraphProcessingState(currentResourceTypeIndex = 1, processedCount = 0))
+
+        // When the order is reset while the final batch is running
+        val shouldContinue = processNextBatchWhileResetting(orderId)
+
+        // Then the order still waits for a rebuild and the previous build is still available
+        assertFalse(shouldContinue)
+        val order = unionGraphOrderRepository.findById(orderId).get()
+        assertEquals(UnionGraphOrder.GraphStatus.PENDING, order.status)
+        assertNull(order.errorMessage)
+        assertEquals(1, unionGraphResourceSnapshotRepository.count(), "Existing snapshots should be kept")
+    }
+
+    private fun saveProcessingOrderWithOldSnapshot(orderId: String, state: UnionGraphProcessingState) {
+        transactionTemplate.executeWithoutResult {
+            unionGraphOrderRepository.save(
+                UnionGraphOrder(
+                    id = orderId,
+                    name = "Test Order Reset",
+                    status = UnionGraphOrder.GraphStatus.PROCESSING,
+                    resourceTypes = listOf("CONCEPT"),
+                    processingStartedAt = Instant.now(),
+                    processingState = state,
+                ),
+            )
+            unionGraphResourceSnapshotRepository.save(
+                UnionGraphResourceSnapshot(
+                    unionGraphId = orderId,
+                    resourceId = "concept-1",
+                    resourceType = "CONCEPT",
+                    resourceGraphData = "<rdf/>",
+                    createdAt = Instant.now().minus(1, ChronoUnit.DAYS),
+                ),
+            )
+        }
+    }
+
+    /**
+     * Runs a batch that reads the order as PROCESSING, and commits a reset to PENDING before the batch
+     * updates the status. The uncommitted reset holds the row lock, so the batch has to wait for it.
+     */
+    private fun processNextBatchWhileResetting(orderId: String): Boolean {
+        val batch =
+            transactionTemplate.execute {
+                unionGraphOrderRepository.resetToPending(orderId)
+                val future = CompletableFuture.supplyAsync { unionGraphService.processNextBatch(orderId) }
+                val deadline = Instant.now().plusSeconds(10)
+                while (!isWaitingForRowLock()) {
+                    assertTrue(Instant.now().isBefore(deadline), "The batch should wait for the reset to commit")
+                    Thread.sleep(20)
+                }
+                future
+            }
+        return batch!!.get(10, TimeUnit.SECONDS)
+    }
+
+    private fun isWaitingForRowLock(): Boolean {
+        val waiting =
+            entityManager
+                .createNativeQuery("SELECT COUNT(*) FROM pg_locks WHERE NOT granted")
+                .singleResult as Number
+        return waiting.toLong() > 0
     }
 
     @Test
